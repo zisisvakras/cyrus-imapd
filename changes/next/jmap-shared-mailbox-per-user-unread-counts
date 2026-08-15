@@ -1,0 +1,37 @@
+Description:
+
+JMAP Mailbox/get now reports unreadEmails and unreadThreads for the user
+making the request, rather than always reporting the mailbox owner's counts.
+
+Sharees of a mailbox that keeps per-user seen state used to be told how much
+unread mail the owner had, which both disagreed with the keywords reported by
+Email/get for the very same messages and disclosed the owner's reading habits.
+The counts now come from the seen state of the user making the request.
+
+They are counted per RFC 8621 section 2, which does not count a draft as
+unread, so they are not the IMAP unseen count: RFC 3501 UNSEEN reports every
+message without \Seen, drafts included.
+
+Only mailboxes the requesting user does not own are recounted, and only when
+an unread count was actually asked for, so Mailbox/get on a user's own
+account is unaffected.
+
+
+Documentation:
+
+(none)
+
+
+Config changes:
+
+(none)
+
+
+Upgrade instructions:
+
+None required.
+
+
+GitHub issue:
+
+https://github.com/cyrusimap/cyrus-imapd/issues/4178

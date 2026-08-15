@@ -1,0 +1,167 @@
+#!perl
+use Cassandane::Tiny;
+
+# Run by both tests below, with statuscache off and on: the JMAP counts come
+# from the requesting user's seen state, never from that cache, so they must
+# not differ.
+sub _shared_unread_counts_body
+{
+    my ($self) = @_;
+
+    my $jmap = $self->{jmap};
+    my $imaptalk = $self->{store}->get_client();
+    my $admintalk = $self->{adminstore}->get_client();
+
+    xlog $self, "share an account with us, we keep our own seen state in it";
+    $self->{instance}->create_user("foo");
+    $admintalk->setacl("user.foo", "cassandane", "lrs") or die;
+
+    my $foostore = Cassandane::IMAPMessageStore->new(
+        host => $self->{store}->{host},
+        port => $self->{store}->{port},
+        username => 'foo',
+        password => 'testpw',
+        verbose => $self->{store}->{verbose},
+    );
+    my $footalk = $foostore->get_client();
+
+    # three unrelated messages, so three threads
+    my %raw = (
+        A => <<"EOF",
+From: <from\@local>\r
+To: <to\@local>\r
+Subject: test1\r
+Message-Id: <messageid1\@foo>\r
+Date: Wed, 7 Dec 2019 22:11:11 +1100\r
+MIME-Version: 1.0\r
+Content-Type: text/plain\r
+\r
+test A\r
+EOF
+        B => <<"EOF",
+From: <from\@local>\r
+To: <to\@local>\r
+Subject: test2\r
+Message-Id: <messageid2\@foo>\r
+Date: Wed, 7 Dec 2019 22:11:11 +1100\r
+MIME-Version: 1.0\r
+Content-Type: text/plain\r
+\r
+test B\r
+EOF
+        C => <<"EOF",
+From: <from\@local>\r
+To: <to\@local>\r
+Subject: test3\r
+Message-Id: <messageid3\@foo>\r
+Date: Wed, 7 Dec 2019 22:11:11 +1100\r
+MIME-Version: 1.0\r
+Content-Type: text/plain\r
+\r
+test C\r
+EOF
+        D => <<"EOF",
+From: <from\@local>\r
+To: <to\@local>\r
+Subject: test4\r
+Message-Id: <messageid4\@foo>\r
+Date: Wed, 7 Dec 2019 22:11:11 +1100\r
+MIME-Version: 1.0\r
+Content-Type: text/plain\r
+\r
+test D\r
+EOF
+    );
+
+    xlog $self, "the owner has three messages and has read all of them";
+    $footalk->append('INBOX', "(\\Seen)", $raw{A}) || die $@;
+    $footalk->append('INBOX', "(\\Seen)", $raw{B}) || die $@;
+    $footalk->append('INBOX', "(\\Seen)", $raw{C}) || die $@;
+
+    my $stat = $footalk->status('INBOX', '(unseen)');
+    $self->assert_num_equals(0, $stat->{unseen});
+
+    xlog $self, "ask over IMAP first, so the status cache is populated";
+    $stat = $imaptalk->status("user.foo", '(unseen)');
+    $self->assert_num_equals(3, $stat->{unseen});
+
+    xlog $self, "we have read none of them, so all three are unread for us";
+    my $inbox = $self->getinbox({ accountId => "foo" });
+    $self->assert_num_equals(3, $inbox->{totalEmails});
+    $self->assert_num_equals(3, $inbox->{unreadEmails});
+    $self->assert_num_equals(3, $inbox->{totalThreads});
+    $self->assert_num_equals(3, $inbox->{unreadThreads});
+
+    xlog $self, "reading one message counts for us only";
+    $imaptalk->select("user.foo") || die;
+    $imaptalk->store('1', '+flags', '(\\Seen)') || die $@;
+
+    $inbox = $self->getinbox({ accountId => "foo" });
+    $self->assert_num_equals(3, $inbox->{totalEmails});
+    $self->assert_num_equals(2, $inbox->{unreadEmails});
+    $self->assert_num_equals(3, $inbox->{totalThreads});
+    $self->assert_num_equals(2, $inbox->{unreadThreads});
+
+    xlog $self, "the owner marking mail unread does not change our counts";
+    $footalk->select('INBOX') || die;
+    $footalk->store('1:*', '-flags', '(\\Seen)') || die $@;
+    $stat = $footalk->status('INBOX', '(unseen)');
+    $self->assert_num_equals(3, $stat->{unseen});
+
+    $inbox = $self->getinbox({ accountId => "foo" });
+    $self->assert_num_equals(3, $inbox->{totalEmails});
+    $self->assert_num_equals(2, $inbox->{unreadEmails});
+    $self->assert_num_equals(3, $inbox->{totalThreads});
+    $self->assert_num_equals(2, $inbox->{unreadThreads});
+
+    xlog $self, "a draft is not unread, however unseen it is (RFC 8621 section 2)";
+    $footalk->append('INBOX', "(\\Draft)", $raw{D}) || die $@;
+
+    $inbox = $self->getinbox({ accountId => "foo" });
+    $self->assert_num_equals(4, $inbox->{totalEmails});
+    $self->assert_num_equals(2, $inbox->{unreadEmails});
+    $self->assert_num_equals(4, $inbox->{totalThreads});
+    $self->assert_num_equals(2, $inbox->{unreadThreads});
+
+    xlog $self, "IMAP still counts the draft: RFC 3501 UNSEEN is every message without \\Seen";
+    $stat = $imaptalk->status("user.foo", '(unseen)');
+    $self->assert_num_equals(3, $stat->{unseen});
+
+    xlog $self, "Email/query agrees with the counts we just reported";
+    my $res = $jmap->CallMethods([['Email/query', {
+        accountId => "foo",
+        filter => {
+            operator => 'AND',
+            conditions => [
+                { inMailbox => $inbox->{id} },
+                { notKeyword => '$seen' },
+                { notKeyword => '$draft' },
+            ],
+        },
+        calculateTotal => JSON::true,
+    }, "R1"]]);
+    $self->assert_num_equals($inbox->{unreadEmails}, $res->[0][1]{total});
+}
+
+sub test_mailbox_get_shared_unread_counts
+    :min_version_3_13 :NoAltNameSpace :NoStartInstances
+    ($self)
+{
+    # explicit, so this stays the no-cache case regardless of the default
+    $self->{instance}->{config}->set('statuscache' => 'off');
+    $self->_start_instances();
+    $self->_setup_http_service_objects();
+
+    $self->_shared_unread_counts_body();
+}
+
+sub test_mailbox_get_shared_unread_counts_statuscache
+    :min_version_3_13 :NoAltNameSpace :NoStartInstances
+    ($self)
+{
+    $self->{instance}->{config}->set('statuscache' => 'on');
+    $self->_start_instances();
+    $self->_setup_http_service_objects();
+
+    $self->_shared_unread_counts_body();
+}

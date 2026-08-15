@@ -27,6 +27,7 @@
 #include "mboxlist.h"
 #include "mboxname.h"
 #include "msgrecord.h"
+#include "seen.h"
 #include "statuscache.h"
 #include "stristr.h"
 #include "sync_log.h"
@@ -414,6 +415,66 @@ static int _findparent(const char *mboxname, mbentry_t **mbentryp)
     return 0;
 }
 
+/* Unread counts for the requesting user rather than the owner. */
+static int _mbox_get_peruser_readcounts(jmap_req_t *req,
+                                        const mbentry_t *mbentry,
+                                        hash_table *props,
+                                        uint32_t *emailunseen,
+                                        uint32_t *threadunseen)
+{
+    struct mailbox *mailbox = NULL;
+    struct seen *seendb = NULL;
+    struct seendata sd = SEENDATA_INITIALIZER;
+    seqset_t *seenuids = NULL;
+    hashu64_table threads = HASHU64_TABLE_INITIALIZER;
+    int want_threads = jmap_wantprop(props, "unreadThreads");
+    uint32_t nemails = 0;
+    uint32_t nthreads = 0;
+
+    int r = mailbox_open_irl(mbentry->name, &mailbox);
+    if (r) return r;
+
+    /* sharedseen: fallback to conversations.db */
+    if (mailbox_internal_seen(mailbox, req->userid)) goto done;
+
+    /* no seen.db yet means nothing read, leaving seenuids NULL */
+    r = seen_open(req->userid, SEEN_SILENT, &seendb);
+    if (!r) {
+        r = seen_read(seendb, mailbox_uniqueid(mailbox), &sd);
+        if (r) goto done;
+        seenuids = seqset_parse(sd.seenuids, NULL, sd.lastuid);
+    }
+    else if (r == IMAP_NOTFOUND) r = 0;
+    else goto done;
+
+    if (want_threads) construct_hashu64_table(&threads, 1024, 0);
+
+    struct mailbox_iter *iter = mailbox_iter_init(mailbox, 0, ITER_SKIP_EXPUNGED);
+    const message_t *msg;
+    while ((msg = mailbox_iter_step(iter))) {
+        const struct index_record *record = msg_record(msg);
+        if (record->system_flags & FLAG_DRAFT) continue;
+        if (seqset_ismember(seenuids, record->uid)) continue;
+        nemails++;
+        if (!want_threads) continue;
+        /* no conversation, so its own thread */
+        if (record->cid) hashu64_insert(record->cid, (void *) 1, &threads);
+        else nthreads++;
+    }
+    mailbox_iter_done(&iter);
+
+    *emailunseen = nemails;
+    if (want_threads) *threadunseen = nthreads + hashu64_count(&threads);
+
+done:
+    free_hashu64_table(&threads, NULL);
+    seqset_free(&seenuids);
+    seen_freedata(&sd);
+    seen_close(&seendb);
+    mailbox_close(&mailbox);
+    return r;
+}
+
 static int _mbox_get_readcounts(jmap_req_t *req,
                                 mbname_t *mbname,
                                 const mbentry_t *mbentry,
@@ -429,13 +490,31 @@ static int _mbox_get_readcounts(jmap_req_t *req,
                 mbname_intname(mbname), error_message(r));
         return r;
     }
+
+    uint32_t emailunseen = convstatus.emailunseen;
+    uint32_t threadunseen = convstatus.threadunseen;
+
+    /* for setseen mailboxes we need to recount for requesting user */
+    if (convstatus.emailexists &&
+        (jmap_wantprop(props, "unreadEmails") ||
+         jmap_wantprop(props, "unreadThreads")) &&
+        !mboxname_userownsmailbox(req->userid, mbentry->name)) {
+        r = _mbox_get_peruser_readcounts(req, mbentry, props,
+                                         &emailunseen, &threadunseen);
+        if (r) {
+            syslog(LOG_ERR, "_mbox_get_peruser_readcounts(%s): %s",
+                    mbname_intname(mbname), error_message(r));
+            return r;
+        }
+    }
+
     if (jmap_wantprop(props, "totalEmails")) {
         json_object_set_new(obj, "totalEmails",
                 json_integer(convstatus.emailexists));
     }
     if (jmap_wantprop(props, "unreadEmails")) {
         json_object_set_new(obj, "unreadEmails",
-                json_integer(convstatus.emailunseen));
+                json_integer(emailunseen));
     }
     if (jmap_wantprop(props, "totalThreads")) {
         json_object_set_new(obj, "totalThreads",
@@ -443,7 +522,7 @@ static int _mbox_get_readcounts(jmap_req_t *req,
     }
     if (jmap_wantprop(props, "unreadThreads")) {
         json_object_set_new(obj, "unreadThreads",
-                json_integer(convstatus.threadunseen));
+                json_integer(threadunseen));
     }
     return 0;
 }
